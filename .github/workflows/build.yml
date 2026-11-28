@@ -1,0 +1,141 @@
+name: Build
+
+# MegaDumper is a WinForms app (net8.0-windows) that P/Invokes kernel32/ntdll,
+# so it only runs on Windows. The Linux job cross-compiles the same Windows
+# binaries from an Ubuntu runner (EnableWindowsTargeting); it cannot produce a
+# native Linux executable.
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_VERSION: "8.0.x"
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: >
+          dotnet restore MegaDumper/MegaDumper.csproj
+          -p:Platform=${{ matrix.arch }}
+          -r win-${{ matrix.arch }}
+
+      - name: Build
+        run: >
+          dotnet build MegaDumper/MegaDumper.csproj
+          -c Release
+          -p:Platform=${{ matrix.arch }}
+          --no-restore
+
+      - name: Publish
+        run: >
+          dotnet publish MegaDumper/MegaDumper.csproj
+          -c Release
+          -p:Platform=${{ matrix.arch }}
+          -r win-${{ matrix.arch }}
+          --self-contained true
+          --no-restore
+          -o publish/win-${{ matrix.arch }}
+
+      - name: Build Scylla native DLL (x64)
+        if: matrix.arch == 'x64'
+        run: |
+          cmake -S Scylla -B Scylla/build -A x64 -DSCYLLA_PYTHON=OFF
+          cmake --build Scylla/build --config Release --target Scylla
+
+      - name: Bundle runtime files
+        shell: pwsh
+        run: |
+          $out = "publish/win-${{ matrix.arch }}"
+          if ("${{ matrix.arch }}" -eq "x64") {
+            Copy-Item "Scylla/build/src/Release/Scylla.dll" -Destination $out
+          }
+          Copy-Item "MegaDumper/MegaDumper_Safe.bat" -Destination $out
+          Copy-Item "README.md" -Destination $out
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MegaDumper-windows-${{ matrix.arch }}
+          path: publish/win-${{ matrix.arch }}
+          if-no-files-found: error
+
+  linux:
+    name: Linux (cross-compile win-x64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore
+        run: >
+          dotnet restore MegaDumper/MegaDumper.csproj
+          -p:EnableWindowsTargeting=true
+          -p:Platform=x64
+          -r win-x64
+
+      - name: Build
+        run: >
+          dotnet build MegaDumper/MegaDumper.csproj
+          -c Release
+          -p:EnableWindowsTargeting=true
+          -p:Platform=x64
+          --no-restore
+
+      - name: Publish
+        run: >
+          dotnet publish MegaDumper/MegaDumper.csproj
+          -c Release
+          -p:EnableWindowsTargeting=true
+          -p:Platform=x64
+          -r win-x64
+          --self-contained true
+          --no-restore
+          -o publish/win-x64
+
+      - name: Bundle runtime files
+        run: |
+          cp MegaDumper/MegaDumper_Safe.bat publish/win-x64/
+          cp README.md publish/win-x64/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MegaDumper-linux-cross-win-x64
+          path: publish/win-x64
+          if-no-files-found: error
